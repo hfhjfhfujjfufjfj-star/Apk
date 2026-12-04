@@ -1,0 +1,129 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect project type
+        id: detect
+        run: |
+          if [ -f project/pubspec.yaml ]; then t=flutter
+          elif [ -f project/settings.gradle ] || [ -f project/settings.gradle.kts ]; then t=android
+          elif [ -f project/main.py ]; then t=python
+          elif [ -f project/index.html ]; then t=web
+          else echo "No supported project in project/"; exit 1
+          fi
+          echo "type=$t" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.detect.outputs.type == 'web' || steps.detect.outputs.type == 'android'
+        with:
+          gradle-version: '8.7'
+
+      - name: Build web
+        if: steps.detect.outputs.type == 'web'
+        run: |
+          mkdir -p web/app/src/main/java/com/example/myapp web/app/src/main/assets
+          cp -r project/. web/app/src/main/assets/
+          cd web
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.myapp'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.myapp'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="MyApp">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/myapp/MainActivity.java <<'EOF'
+          package com.example.myapp;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebView;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  WebView view = new WebView(this);
+                  view.getSettings().setJavaScriptEnabled(true);
+                  view.getSettings().setDomStorageEnabled(true);
+                  view.loadUrl("file:///android_asset/index.html");
+                  setContentView(view);
+              }
+          }
+          EOF
+          gradle assembleDebug
+
+      - name: Build Android
+        if: steps.detect.outputs.type == 'android'
+        working-directory: project
+        run: |
+          if [ -f gradlew ]; then bash gradlew assembleDebug; else gradle assembleDebug; fi
+
+      - uses: subosito/flutter-action@v2
+        if: steps.detect.outputs.type == 'flutter'
+        with:
+          channel: stable
+
+      - name: Build Flutter
+        if: steps.detect.outputs.type == 'flutter'
+        working-directory: project
+        run: |
+          [ -d android ] || flutter create --platforms=android .
+          flutter pub get
+          flutter build apk --debug
+
+      - name: Build Python (Kivy)
+        if: steps.detect.outputs.type == 'python'
+        working-directory: project
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip unzip autoconf libtool pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev
+          pip install buildozer cython
+          [ -f buildozer.spec ] || buildozer init
+          sed -i 's/^#\? *android.accept_sdk_license *=.*/android.accept_sdk_license = True/' buildozer.spec
+          buildozer android debug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: |
+            web/app/build/outputs/apk/**/*.apk
+            project/**/build/outputs/**/*.apk
+            project/bin/*.apk
+          if-no-files-found: error
